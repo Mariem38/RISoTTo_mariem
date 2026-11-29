@@ -16,7 +16,10 @@ other groups then fill each split to --frac of the samples. The result depends o
 random orders (--seed) are tried and the most balanced one is kept;
 groups larger than --max-group samples always go to train, so that one RNA family cannot fill a test set.
 
-Outputs (in --out-dir):
+Chain and crop files without PSU/5MC/OMG are dropped before clustering (--keep-unmodified-split-files keeps them):
+the small entries are the original data, the split files only add modified residues.
+
+Outputs (in --out-dir, prefix --prefix):
   splits_mods_{train,validation,test}.txt   sample ids as stored in the h5 (e.g. 1EHZ, 7F5S_L5-CROP3)
   splits_mods_samples.csv                   sample, kind, cluster group, split, sequence length, PSU/5MC/OMG
 
@@ -37,6 +40,8 @@ import pandas as pd
 ROOT = "/scratch/izar/maazoun"
 MMSEQS = f"{ROOT}/tools/mmseqs/bin/mmseqs"
 MODS = ["PSU", "5MC", "OMG"]
+GRNADE_FILES = {"train": "grnade_das_train_set.txt", "validation": "grnade_das_validation_set_psu.txt",
+                "test": "grnade_das_test_set.txt"}
 TRAIN_MAX_SIZE, TRAIN_MIN_RES, TRAIN_MAX_BA = 1024 * 8, 10, 1   # config.py
 MIN_KMER_LEN = 11                                                 # mmseqs -k 11
 
@@ -115,6 +120,13 @@ def main():
     ap.add_argument("--balance-tol", type=float, default=1.25,
                     help="a split may exceed its share of the balanced modification by this factor")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--keep-unmodified-split-files", action="store_true",
+                    help="keep chain/crop files without PSU/5MC/OMG (default: split files only add modifications)")
+    ap.add_argument("--prefix", default="splits_mods", help="output file prefix")
+    ap.add_argument("--grnade-baseline", action="store_true",
+                    help="small entries keep their gRNAde Das split; small entries outside the gRNAde lists are only "
+                         "kept with a modification; chains, crops and those entries get their own 90/5/5 split")
+    ap.add_argument("--grnade-dir", default=f"{ROOT}/risotto/datasets")
     ap.add_argument("--workers", type=int, default=min(8, os.cpu_count()))
     a = ap.parse_args()
 
@@ -154,10 +166,30 @@ def main():
                         **{f"n_{m}": mods[m] for m in MODS}})
     print(f"small entries passing the training filters: {len(small_ids)} (read errors: {len(errors)})")
 
+    # --- split files (chains of large entries, crops) only add modifications: the small entries are the
+    # original data; a chain or crop without PSU/5MC/OMG is dropped (before clustering, so splits rebalance)
+    if not a.keep_unmodified_split_files:
+        n0 = len(samples)
+        samples = [s for s in samples if s["kind"] == "entry" or any(s[f"n_{m}"] > 0 for m in MODS)]
+        print(f"dropped {n0 - len(samples)} chain/crop files without modification -> {len(samples)} samples")
+
+    # --- gRNAde Das split of the small entries (by PDB id, as the v7 runs matched them)
+    grnade = {}
+    if a.grnade_baseline:
+        for s, fn in GRNADE_FILES.items():
+            for x in open(os.path.join(a.grnade_dir, fn)).read().split():
+                grnade.setdefault(x.upper().split("_")[0].split("-")[0], s)
+        n0 = len(samples)
+        for smp in samples:
+            smp["grnade"] = grnade.get(smp["pdb_id"].upper(), "") if smp["kind"] == "entry" else ""
+        samples = [s for s in samples if s["kind"] != "entry" or s["grnade"] or any(s[f"n_{m}"] > 0 for m in MODS)]
+        print(f"gRNAde baseline: dropped {n0 - len(samples)} small entries outside the gRNAde lists without modification")
+        print("  small entries per gRNAde split:", dict(Counter(s["grnade"] for s in samples if s["grnade"])))
+
     # --- cluster unique sequences
     uniq = sorted({s for smp in samples for s in smp["seqs"]})
     long_seqs = [s for s in uniq if len(s) >= MIN_KMER_LEN]
-    rep = run_mmseqs(long_seqs, os.path.join(a.out_dir, "mmseqs_splits"), a.min_seq_id, a.cov, a.workers)
+    rep = run_mmseqs(long_seqs, os.path.join(a.out_dir, f"mmseqs_{a.prefix}"), a.min_seq_id, a.cov, a.workers)
     for s in uniq:
         rep.setdefault(s, s)          # short or unclustered sequences: their own cluster
     print(f"unique sequences: {len(uniq)} -> clusters: {len(set(rep.values()))}")
@@ -187,11 +219,30 @@ def main():
         return out
     gmods = {g: distinct_mods(d) for g, d in df.groupby("group")}
 
-    # --- 90/5/5 by group: validation and test each with ~frac of the samples and of the distinct residues
-    # of every --balance modification
+    # --- gRNAde baseline: entries keep their gRNAde split; the other samples ("mods" track) follow their group:
+    # dropped when it holds a gRNAde validation/test entry (no leakage into the gRNAde sets), train when it
+    # holds a gRNAde train entry (no leakage into the mods sets), otherwise split below
+    df["split"] = ""
+    df["track"] = "mods"
+    if a.grnade_baseline:
+        fixed = df.grnade != ""
+        df.loc[fixed, "split"] = df.grnade[fixed]
+        df.loc[fixed, "track"] = "grnade"
+        fixed_splits = df[fixed].groupby("group").split.agg(set)
+        g_eval = {g for g, ss in fixed_splits.items() if ss & {"validation", "test"}}
+        g_train = set(fixed_splits.index) - g_eval
+        df.loc[~fixed & df.group.isin(g_eval), "split"] = "dropped"
+        df.loc[~fixed & df.group.isin(g_train), "split"] = "train"
+        print(f"mods track: {int((~fixed & df.group.isin(g_eval)).sum())} samples dropped (group of a gRNAde "
+              f"validation/test entry), {int((~fixed & df.group.isin(g_train)).sum())} to train (group of a gRNAde train entry)")
+    pool = df.split == ""
+    sizes = df[pool].group.value_counts()
+
+    # --- 90/5/5 by group of the remaining samples: validation and test each with ~frac of the samples and of the
+    # distinct residues of every --balance modification
     bal = a.balance
-    b_target = {m: a.frac * sum(v[m] for v in gmods.values()) for m in bal}
-    n_target, cap = a.frac * len(df), a.max_group * len(df)
+    b_target = {m: a.frac * sum(gmods[g][m] for g in sizes.index) for m in bal}
+    n_target, cap = a.frac * int(pool.sum()), a.max_group * len(df)
     evals = ("validation", "test")
 
     def assign(order):
@@ -235,30 +286,35 @@ def main():
     rng = np.random.default_rng(a.seed)
     best_dev, split_of = min((assign(rng.permutation(sizes.index.values)) for _ in range(a.tries)), key=lambda x: x[0])
     print(f"best of {a.tries} orders: worst deviation from the targets {best_dev:.1%}")
-    df["split"] = df.group.map(split_of)
+    df.loc[pool, "split"] = df.group[pool].map(split_of)
 
     os.makedirs(a.out_dir, exist_ok=True)
+    def write_ids(name, mask):
+        with open(os.path.join(a.out_dir, f"{a.prefix}_{name}.txt"), "w") as f:
+            f.write("\n".join(sorted(df["sample"][mask])) + "\n")
     for s in ("train", "validation", "test"):
-        ids = sorted(df["sample"][df.split == s])
-        with open(os.path.join(a.out_dir, f"splits_mods_{s}.txt"), "w") as f:
-            f.write("\n".join(ids) + "\n")
+        write_ids(s, df.split == s)              # validation/test: both tracks together
+        if a.grnade_baseline:
+            for t in ("grnade", "mods"):
+                if s != "train":
+                    write_ids(f"{s}_{t}", (df.split == s) & (df.track == t))
     df["seq_lengths"] = df.seqs.map(lambda x: ";".join(str(len(s)) for s in x))
-    df.drop(columns=["seqs", "group_key", "crop_chain"]).to_csv(os.path.join(a.out_dir, "splits_mods_samples.csv"), index=False)
+    df.drop(columns=["seqs", "group_key", "crop_chain"]).to_csv(os.path.join(a.out_dir, f"{a.prefix}_samples.csv"), index=False)
 
     # --- summary
-    summ = df.groupby("split").agg(samples=("sample", "size"), groups=("group", "nunique"),
+    summ = df.groupby(["split", "track"]).agg(samples=("sample", "size"), groups=("group", "nunique"),
                                    entries=("kind", lambda k: (k == "entry").sum()),
                                    chain_files=("kind", lambda k: (k == "chain").sum()),
                                    crops=("kind", lambda k: (k == "crop").sum()),
                                    **{f"{m} occurrences": (f"n_{m}", "sum") for m in MODS})
     summ["fraction"] = (summ.samples / len(df)).round(3)
+    dist = {k: distinct_mods(d) for k, d in df.groupby(["split", "track"])}
     for m in MODS:
-        summ[f"{m} distinct"] = [sum(gmods[g][m] for g, s in split_of.items() if s == sp) for sp in summ.index]
-    for m in a.balance:
-        summ[f"{m} fraction"] = (summ[f"{m} distinct"] / summ[f"{m} distinct"].sum()).round(3)
+        summ[f"{m} distinct"] = [dist[k][m] for k in summ.index]
     with pd.option_context("display.width", 250):
-        print("\n" + summ.loc[["train", "validation", "test"]].to_string())
-    print(f"\nwritten: {a.out_dir}/splits_mods_{{train,validation,test}}.txt and splits_mods_samples.csv")
+        print("\n" + summ.to_string())
+    extra = " and {validation,test}_{grnade,mods}.txt" if a.grnade_baseline else ""
+    print(f"\nwritten: {a.out_dir}/{a.prefix}_{{train,validation,test}}.txt{extra}, {a.prefix}_samples.csv")
 
 
 if __name__ == "__main__":
