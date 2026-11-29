@@ -75,7 +75,12 @@ rna_chem = {"purines" : ['A', 'G', 'OMG'],
 #Added PSU to the list of purines and pyrimidines to be able to encode it as a standard residue in the model.
 purine_atoms_cg = ["P", "C4'", "O2'", "N9"] # A/G/OMG
 pyrimidine_atoms_cg = ["P", "C4'", "O2'", "N1"] #U/C/5MC
-psu_atoms_cg = ["P", "C4'", "O2'", "C5"] # PSU: base attached through C5 
+# PSU: the base is attached through C5, so C5 sits where N1 sits in U (1.5 A from C1') and N1 sits
+# across the ring (3.8 A). Taking C5 as the coarse-grained base atom made PSU the only nucleotide whose
+# 4th atom is a carbon: qe (element) is never masked, so the model read PSU straight off the element
+# one-hot and scored MCC 1.00 from step 4095. N1 keeps the element uniform with every other residue;
+# what remains is the real geometric signature of the flipped ring.
+psu_atoms_cg = ["P", "C4'", "O2'", "N1"] # PSU
 
 
 # resname categories
